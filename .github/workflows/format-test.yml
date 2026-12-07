@@ -1,0 +1,312 @@
+name: Sejong document format test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Install readers and OCR
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libreoffice-writer libreoffice-calc libreoffice-impress tesseract-ocr tesseract-ocr-kor tesseract-ocr-eng fonts-noto-cjk
+          python3 -m venv /tmp/sejong-test-venv
+          /tmp/sejong-test-venv/bin/pip install requests beautifulsoup4 olefile pymupdf pillow openpyxl python-docx python-pptx
+      - name: Validate document formats
+        shell: bash
+        run: |
+          /tmp/sejong-test-venv/bin/python -u - <<'PYCODE'
+          """Manual document reader validation; does not send Discord messages or schedule runs."""
+          import io, os, re, struct, subprocess, tempfile, unicodedata, zipfile, zlib
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          
+          import requests
+          from bs4 import BeautifulSoup
+          import fitz
+          from PIL import Image, ImageDraw, ImageFont
+          import openpyxl
+          from docx import Document
+          from pptx import Presentation
+          
+          MAX_BYTES = 30 * 1024 * 1024
+          MAX_EXPANDED = 120 * 1024 * 1024
+          MAX_MEMBERS = 3000
+          MAX_PAGES = 60
+          BASE = 'https://sssc.sje.go.kr'
+          BOARD = BASE + '/sssc/pt/pst/selectPstList.do?mi=1137&bbsId=1067'
+          ENGLISH = re.compile(r'영\s*어|파\s*닉\s*스|잉\s*글\s*리\s*시|\benglish\b|\bphonics\b', re.I)
+          IMAGE_EXT = {'.jpg','.jpeg','.png','.bmp','.tif','.tiff','.webp'}
+          LEGACY = {'.doc': ('docx','MS Word 2007 XML'), '.xls': ('xlsx','Calc MS Excel 2007 XML'), '.ppt': ('pptx','Impress MS PowerPoint 2007 XML'), '.rtf': ('docx','MS Word 2007 XML')}
+          
+          class ReadError(Exception): pass
+          
+          def normalize(text):
+              return unicodedata.normalize('NFKC', text).replace('\x00','').strip()
+          
+          def contains_english(text):
+              # Extraction smoke test only, not a claim that a word is a recruitment field.
+              return bool(ENGLISH.search(normalize(text)))
+          
+          def unzip(data):
+              z = zipfile.ZipFile(io.BytesIO(data))
+              items = z.infolist()
+              if len(items) > MAX_MEMBERS or sum(i.file_size for i in items) > MAX_EXPANDED:
+                  z.close(); raise ReadError('archive size limit')
+              if any(i.flag_bits & 1 for i in items):
+                  z.close(); raise ReadError('encrypted archive')
+              return z
+          
+          def local(tag): return tag.rsplit('}',1)[-1]
+          
+          def paragraphs(xml):
+              root = ET.fromstring(xml)
+              output = []
+              for p in root.iter():
+                  if local(p.tag) != 'p': continue
+                  def collect(n):
+                      if n is not p and local(n.tag) == 'p': return ''
+                      if local(n.tag) == 't': return n.text or ''
+                      if local(n.tag) in {'tab','lineBreak','br'}: return ' '
+                      return ''.join(collect(c) for c in n)
+                  line = collect(p)
+                  if line.strip(): output.append(line)
+              return '\n'.join(output)
+          
+          def ocr_image(data):
+              with Image.open(io.BytesIO(data)) as im:
+                  if im.width * im.height > 40_000_000: raise ReadError('image pixel limit')
+                  if getattr(im,'n_frames',1) > MAX_PAGES: raise ReadError('image page limit')
+                  parts=[]
+                  for i in range(getattr(im,'n_frames',1)):
+                      im.seek(i)
+                      with tempfile.TemporaryDirectory() as d:
+                          p = Path(d)/'scan.png'
+                          im.convert('RGB').save(p)
+                          r = subprocess.run(['tesseract',str(p),'stdout','-l','kor+eng','--psm','6'], capture_output=True,timeout=60)
+                          if r.returncode: raise ReadError('OCR failed')
+                          parts.append(r.stdout.decode('utf-8',errors='strict'))
+                  return '\n'.join(parts)
+          
+          def pdf_text(data):
+              parts=[]
+              with fitz.open(stream=data,filetype='pdf') as doc:
+                  if doc.needs_pass: raise ReadError('password protected PDF')
+                  if not 0 < len(doc) <= MAX_PAGES: raise ReadError('PDF page limit')
+                  for page in doc:
+                      text=page.get_text('text',sort=True)
+                      parts.append(text)
+                      # Also OCR mixed image/text pages so a scanned table is not ignored.
+                      if len(text.strip()) < 15 or page.get_images(full=True):
+                          parts.append(ocr_image(page.get_pixmap(dpi=250).tobytes('png')))
+              return '\n'.join(parts)
+          
+          def hwp_records(data):
+              pos=0; lines=[]
+              while pos < len(data):
+                  if len(data)-pos < 4: raise ReadError('truncated HWP record')
+                  header=struct.unpack_from('<I',data,pos)[0]; pos+=4
+                  tag=header & 0x3ff; size=header>>20
+                  if size==0xfff:
+                      if len(data)-pos < 4: raise ReadError('truncated HWP extended record')
+                      size=struct.unpack_from('<I',data,pos)[0]; pos+=4
+                  if size>len(data)-pos: raise ReadError('invalid HWP record length')
+                  payload=data[pos:pos+size]; pos+=size
+                  if tag != 67: continue  # HWPTAG_PARA_TEXT
+                  if len(payload)%2: raise ReadError('invalid HWP UTF-16 record')
+                  cleaned=bytearray(); j=0
+                  while j<len(payload):
+                      c=struct.unpack_from('<H',payload,j)[0]
+                      # HWP inline/extended controls consume eight UTF-16 code units.
+                      if c in {1,2,3,4,5,6,7,8,9,11,12,14,15,16,17,18,21,22,23}:
+                          if c==9: cleaned.extend(b' \x00')
+                          j+=16
+                      elif c<32:
+                          cleaned.extend(b'\n\x00' if c in {10,13} else b' \x00'); j+=2
+                      else:
+                          cleaned.extend(payload[j:j+2]); j+=2
+                  lines.append(cleaned.decode('utf-16le',errors='replace').strip())
+              return '\n'.join(lines)
+          
+          def inflate(data):
+              obj=zlib.decompressobj(-15)
+              out=obj.decompress(data,MAX_EXPANDED+1)
+              if len(out)>MAX_EXPANDED or obj.unconsumed_tail or not obj.eof: raise ReadError('invalid or oversized compressed HWP stream')
+              return out
+          
+          def hwp_text(data):
+              import olefile
+              with olefile.OleFileIO(io.BytesIO(data)) as ole:
+                  header=ole.openstream('FileHeader').read()
+                  if not header.startswith(b'HWP Document File') or len(header)<40: raise ReadError('not HWP 5')
+                  flags=struct.unpack_from('<I',header,36)[0]
+                  if flags & 6: raise ReadError('encrypted/distribution HWP')
+                  sections=sorted((x for x in ole.listdir() if len(x)==2 and x[0]=='BodyText' and re.fullmatch(r'Section\d+',x[1])),key=lambda x:int(x[1][7:]))
+                  if not sections: raise ReadError('no HWP body sections')
+                  parts=[]
+                  for x in sections:
+                      raw=ole.openstream(x).read()
+                      parts.append(hwp_records(inflate(raw) if flags&1 else raw))
+                  return '\n'.join(parts)
+          
+          def convert(src, target, filt, directory):
+              directory=Path(directory); directory.mkdir(parents=True,exist_ok=True)
+              profile=directory/'lo-profile'
+              r=subprocess.run(['libreoffice','-env:UserInstallation='+profile.resolve().as_uri(),'--headless','--convert-to',f'{target}:{filt}','--outdir',str(directory),str(src)],capture_output=True,timeout=90)
+              out=directory/(Path(src).stem+'.'+target)
+              if r.returncode or not out.exists() or not out.stat().st_size: raise ReadError('LibreOffice conversion failed: '+Path(src).suffix)
+              return out
+          
+          def extract(name,data,depth=0):
+              ext=Path(name).suffix.lower()
+              if not data or len(data)>MAX_BYTES or depth>3: raise ReadError('empty, oversized or deeply nested file')
+              if ext=='.hwp': text=hwp_text(data)
+              elif ext=='.pdf': text=pdf_text(data)
+              elif ext in IMAGE_EXT: text=ocr_image(data)
+              elif ext in LEGACY:
+                  target,filt=LEGACY[ext]
+                  with tempfile.TemporaryDirectory() as d:
+                      src=Path(d)/('source'+ext); src.write_bytes(data)
+                      out=convert(src,target,filt,Path(d)/'converted')
+                      text=extract(out.name,out.read_bytes(),depth+1)
+              elif ext in {'.docx','.pptx','.hwpx','.xlsx','.xlsm'}:
+                  with unzip(data) as z:
+                      names=z.namelist()
+                      if ext=='.docx': members=[n for n in names if re.fullmatch(r'word/(document|header\d+|footer\d+|footnotes|endnotes)\.xml',n)]
+                      elif ext=='.pptx': members=[n for n in names if re.fullmatch(r'ppt/slides/slide\d+\.xml',n)]
+                      elif ext=='.hwpx': members=[n for n in names if re.fullmatch(r'Contents/section\d+\.xml',n,re.I)]
+                      else: members=[]
+                      if ext in {'.xlsx','.xlsm'}:
+                          wb=openpyxl.load_workbook(io.BytesIO(data),read_only=True,data_only=True,keep_links=False)
+                          lines=[]; cell_count=0
+                          try:
+                              for ws in wb.worksheets:
+                                  if (ws.max_row or 0)*(ws.max_column or 0)>200000: raise ReadError('spreadsheet cell limit')
+                                  for row in ws.iter_rows(values_only=True):
+                                      cell_count+=len(row)
+                                      if cell_count>200000: raise ReadError('spreadsheet cell limit')
+                                      lines.append(' | '.join(str(v) for v in row if v is not None))
+                          finally: wb.close()
+                          text='\n'.join(lines)
+                      else:
+                          if not members: raise ReadError('missing document XML')
+                          text='\n'.join(paragraphs(z.read(n)) for n in members)
+              elif ext=='.zip':
+                  with unzip(data) as z:
+                      members=[i for i in z.infolist() if not i.is_dir() and not i.filename.startswith('__MACOSX/') and not Path(i.filename).name.startswith('.')]
+                      if not members or len(members)>100: raise ReadError('empty or too many ZIP files')
+                      text='\n'.join(extract(i.filename,z.read(i),depth+1) for i in members)
+              elif ext in {'.txt','.csv','.html','.htm'}:
+                  for enc in ('utf-8-sig','utf-16','cp949') if data.startswith((b'\xff\xfe',b'\xfe\xff')) else ('utf-8-sig','cp949'):
+                      try: text=data.decode(enc); break
+                      except UnicodeError: continue
+                  else: raise ReadError('unknown text encoding')
+                  if ext in {'.html','.htm'}:
+                      soup=BeautifulSoup(text,'html.parser')
+                      for tag in soup(['script','style','noscript']): tag.decompose()
+                      text=soup.get_text('\n',strip=True)
+              else: raise ReadError('unsupported extension '+ext)
+              text=normalize(text)
+              if not text or not any(c.isalnum() for c in text): raise ReadError('no readable text')
+              return text
+          
+          def fixture_set(root, positive):
+              root=Path(root); root.mkdir()
+              subject='영어회화' if positive else '창의수학'
+              text='모집 분야\n'+subject
+              out={}
+              def put(ext,data):
+                  p=root/('fixture.'+ext); p.write_bytes(data); out[ext]=p
+              put('txt',text.encode('utf-8'))
+              put('csv',('모집 분야,과목\n수업,'+subject).encode('cp949'))
+              put('html',('<html><table><tr><td>모집 분야</td><td>'+subject+'</td></tr></table></html>').encode('utf-8'))
+              put('htm',out['html'].read_bytes())
+              d=Document(); d.add_paragraph('모집 분야'); d.add_table(rows=1,cols=1).cell(0,0).text=subject
+              p=root/'fixture.docx'; d.save(p); out['docx']=p
+              wb=openpyxl.Workbook(); wb.active['A1']='모집 분야'; wb.create_sheet('마지막')['B3']=subject
+              p=root/'fixture.xlsx'; wb.save(p); out['xlsx']=p; wb.close()
+              prs=Presentation(); prs.slides.add_slide(prs.slide_layouts[6]); sl=prs.slides.add_slide(prs.slide_layouts[6]); from pptx.util import Inches
+              sl.shapes.add_table(1,1,Inches(1),Inches(1),Inches(5),Inches(1)).table.cell(0,0).text=subject
+              p=root/'fixture.pptx'; prs.save(p); out['pptx']=p
+              for ext,source,filt in [('doc','docx','MS Word 97'),('xls','xlsx','MS Excel 97'),('ppt','pptx','MS PowerPoint 97'),('rtf','docx','Rich Text Format'),('xlsm','xlsx','Calc MS Excel 2007 VBA XML')]:
+                  converted=convert(out[source],ext,filt,root/('make-'+ext)); put(ext,converted.read_bytes())
+              # Minimal HWPX section fixture: tests ZIP/XML paragraph and table extraction.
+              buf=io.BytesIO()
+              with zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED) as z:
+                  z.writestr('mimetype','application/hwp+zip'); z.writestr('Contents/section0.xml',f'<sec xmlns="urn:test"><p><run><t>모집 분야</t></run></p><p><run><t>{subject}</t></run></p></sec>')
+              put('hwpx',buf.getvalue())
+              pdf=fitz.open(); p=pdf.new_page(); p.insert_text((72,72),'Recruitment subjects'); p=pdf.new_page(); p.insert_text((72,72),'English conversation' if positive else 'Mathematics'); put('pdf',pdf.tobytes()); pdf.close()
+              # Image fixtures are high contrast and contain Korean recruitment text.
+              fontpath=subprocess.check_output(['fc-match','-f','%{file}','Noto Sans CJK KR'],text=True).strip()
+              font=ImageFont.truetype(fontpath,72)
+              im=Image.new('RGB',(1200,420),'white'); draw=ImageDraw.Draw(im); draw.text((90,45),'모집 분야',font=font,fill='black'); draw.text((90,165),subject,font=font,fill='black')
+              for ext,fmt in [('png','PNG'),('jpg','JPEG'),('jpeg','JPEG'),('bmp','BMP'),('tiff','TIFF'),('tif','TIFF'),('webp','WEBP')]:
+                  b=io.BytesIO(); im.save(b,format=fmt); put(ext,b.getvalue())
+              b=io.BytesIO(); im.save(b,format='PDF',resolution=150.0); put('scan.pdf',b.getvalue())
+              b=io.BytesIO()
+              with zipfile.ZipFile(b,'w',zipfile.ZIP_DEFLATED) as z:
+                  z.writestr('nested/notice.docx',out['docx'].read_bytes()); z.writestr('readme.txt','안내')
+              put('zip',b.getvalue())
+              return out
+          
+          def real_hwp_test():
+              s=requests.Session(); s.headers['User-Agent']='Mozilla/5.0 (compatible; SejongEnglishAlertTest/1.0)'
+              r=s.get(BOARD,timeout=25); r.raise_for_status()
+              fields={'bbsId':'1067','mi':'1137','pstSn':'252532','listCo':'10','searchType':'all','searchValue':''}
+              r=s.post(BASE+'/sssc/pt/pst/selectPstInfo.do',data=fields,headers={'Referer':BOARD,'Origin':BASE},timeout=25); r.raise_for_status()
+              if '가락초등학교' not in BeautifulSoup(r.content,'html.parser').get_text(): raise ReadError('real sample detail unavailable')
+              r=s.get(BASE+'/sssc/pt/pst/fileDownChk.do',params=fields,headers={'Referer':BOARD,'X-Requested-With':'XMLHttpRequest'},timeout=25); r.raise_for_status()
+              result=r.json()
+              if result.get('mssage'): raise ReadError('real sample attachment denied')
+              files=result.get('pstFileList') or []
+              found=False
+              for f in files:
+                  name=f.get('fileNm','')
+                  if not name.lower().endswith('.hwp') and f.get('fileExtnNm','').lower()!='hwp': continue
+                  try:
+                      with s.get(BASE+'/common/pstFileDownload.do',params={'fileKey':f['dwnldUrlAddr']},headers={'Referer':BOARD},timeout=30,stream=True) as rr:
+                          rr.raise_for_status(); buf=bytearray()
+                          for chunk in rr.iter_content(65536):
+                              buf.extend(chunk)
+                              if len(buf)>MAX_BYTES: raise ReadError('sample size limit')
+                  except requests.RequestException: raise ReadError('sample download failed') from None
+                  text=extract('sample.hwp',bytes(buf))
+                  if '창의수학' not in re.sub(r'\s+','',text) or '레고닥터' not in re.sub(r'\s+','',text): raise ReadError('known HWP subjects missing')
+                  print('PASS: HWP real Garak sample; known subjects extracted')
+                  print('HWP keyword smoke test:', 'present (check context)' if contains_english(text) else 'absent')
+                  found=True
+              if not found: raise ReadError('real HWP sample not found')
+          
+          def main():
+              failed=[]; passed=0
+              with tempfile.TemporaryDirectory() as d:
+                  for positive in (False,True):
+                      fixtures=fixture_set(Path(d)/('yes' if positive else 'no'),positive)
+                      for ext,p in fixtures.items():
+                          try:
+                              result=contains_english(extract(p.name,p.read_bytes()))
+                              if result!=positive: raise ReadError('English keyword result mismatch')
+                              print(f'PASS: {ext} / English={positive}',flush=True); passed+=1
+                          except Exception as e:
+                              failed.append(f'{ext} / English={positive}: {type(e).__name__}'); print('FAIL:',failed[-1],flush=True)
+              for positive in (False,True):
+                  subject='영어회화' if positive else '창의수학'
+                  body=(subject+'\r').encode('utf-16le'); raw=struct.pack('<I',67 | (len(body)<<20))+body
+                  if contains_english(hwp_records(raw))!=positive: failed.append('HWP paragraph record')
+                  else: print('PASS: HWP paragraph record / English='+str(positive)); passed+=1
+              try: real_hwp_test(); passed+=1
+              except Exception as e: failed.append('real HWP: '+type(e).__name__); print('FAIL:',failed[-1])
+              for name,data in [('broken.pdf',b'bad'),('unknown.bin',b'unknown'),('empty.txt',b'')]:
+                  try: extract(name,data)
+                  except Exception: print('PASS: unreadable rejected /',name); passed+=1
+                  else: failed.append('unreadable incorrectly accepted: '+name)
+              print('TOTAL PASS:',passed,'FAIL:',len(failed))
+              print('NOTE: synthetic fixtures test extraction, not real-world recruitment-field classification.')
+              print('NOTE: HWPX fixture is minimal XML; real positive HWP and real HWPX samples still need verification.')
+              if failed: raise SystemExit(1)
+              print('FORMAT TEST PASSED')
+          
+          if __name__=='__main__': main()
+          PYCODE
