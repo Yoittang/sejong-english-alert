@@ -1,0 +1,83 @@
+name: Sejong site connection test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Install test dependencies
+        run: python3 -m pip install requests beautifulsoup4
+      - name: Check public board and attachment
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import requests
+          from bs4 import BeautifulSoup
+
+          base = 'https://sssc.sje.go.kr'
+          board = base + '/sssc/pt/pst/selectPstList.do?mi=1137&bbsId=1067'
+          detail = base + '/sssc/pt/pst/selectPstInfo.do'
+          check = base + '/sssc/pt/pst/fileDownChk.do'
+          s = requests.Session()
+          s.headers.update({'User-Agent': 'Mozilla/5.0 (compatible; SejongEnglishAlertTest/1.0)'})
+          r = s.get(board, timeout=25)
+          r.raise_for_status()
+          soup = BeautifulSoup(r.content, 'html.parser')
+          entries = soup.select('#pstListTable a.pstInfoBtn[data-id]')
+          if not entries:
+              raise SystemExit('FAIL: board posts not found; check access or site structure.')
+          print('PASS: board list; post count:', len(entries))
+          post = next((a for a in entries if a.get('data-id') == '252532'), entries[0])
+          post_id = post['data-id']
+          print('Test post ID:', post_id)
+          fields = {'bbsId': '1067', 'mi': '1137', 'pstSn': post_id,
+                    'listCo': '10', 'searchType': 'all', 'searchValue': ''}
+          r = s.post(detail, data=fields, headers={'Referer': board, 'Origin': base}, timeout=25)
+          r.raise_for_status()
+          page = BeautifulSoup(r.content, 'html.parser')
+          title = ' '.join(post.stripped_strings)
+          norm = lambda t: ''.join(t.split())
+          content = page.select_one('#subCntTab .content')
+          detail_ok = bool(content and norm(title) in norm(content.get_text(' ', strip=True)))
+          print('PASS: detail page' if detail_ok else 'CHECK: detail page did not match post title')
+          r = s.get(check, params=fields, headers={'Referer': board, 'X-Requested-With': 'XMLHttpRequest'}, timeout=25)
+          r.raise_for_status()
+          try:
+              result = r.json()
+          except ValueError:
+              raise SystemExit('FAIL: attachment check did not return JSON.')
+          if not isinstance(result, dict) or result.get('mssage'):
+              raise SystemExit('FAIL: attachment permission check did not grant access.')
+          files = result.get('pstFileList') or []
+          if not files:
+              raise SystemExit('FAIL: no attachment records returned.')
+          print('PASS: attachment list; file count:', len(files))
+          target = next((f for f in files if f.get('dwnldUrlAddr')), None)
+          if not target or not target.get('dwnldUrlAddr'):
+              raise SystemExit('FAIL: attachment download address missing.')
+          # Download only one file for the diagnostic; never log the file key.
+          try:
+              with s.get(base + '/common/pstFileDownload.do', params={'fileKey': target['dwnldUrlAddr']},
+                         headers={'Referer': board}, timeout=30, stream=True) as r:
+                  r.raise_for_status()
+                  size = 0
+                  head = b''
+                  for part in r.iter_content(65536):
+                      if not head:
+                          head = part[:16]
+                      size += len(part)
+                      if size > 25 * 1024 * 1024:
+                          raise SystemExit('FAIL: diagnostic file exceeded 25 MB limit.')
+          except requests.RequestException:
+              raise SystemExit('FAIL: download request failed (details hidden to protect file key).') from None
+          kind = ('HWP/OLE' if head.startswith(bytes.fromhex('D0CF11E0A1B11AE1')) else
+                  'ZIP/HWPX/DOCX' if head.startswith(b'PK') else
+                  'PDF' if head.startswith(b'%PDF-') else 'UNKNOWN')
+          if kind == 'UNKNOWN' or not size:
+              raise SystemExit('FAIL: response was not a recognized document.')
+          print('PASS: attachment download;', kind, '; bytes:', size)
+          print('SITE TEST PASSED' if detail_ok else 'ATTACHMENT TEST PASSED; detail needs review')
+          PY
