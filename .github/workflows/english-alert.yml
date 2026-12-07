@@ -44,13 +44,13 @@ jobs:
           import io, os, re, struct, subprocess, tempfile, unicodedata, zipfile, zlib
           from pathlib import Path
           from xml.etree import ElementTree as ET
-
+          
           import requests
           from bs4 import BeautifulSoup
           import pymupdf as fitz
           from PIL import Image
           import openpyxl
-
+          
           MAX_BYTES = 30 * 1024 * 1024
           MAX_EXPANDED = 120 * 1024 * 1024
           MAX_MEMBERS = 3000
@@ -60,16 +60,16 @@ jobs:
           ENGLISH = re.compile(r'영\s*어|파\s*닉\s*스|잉\s*글\s*리\s*시|\benglish\b|\bphonics\b', re.I)
           IMAGE_EXT = {'.jpg','.jpeg','.png','.bmp','.tif','.tiff','.webp'}
           LEGACY = {'.doc': ('docx','MS Word 2007 XML'), '.xls': ('xlsx','Calc MS Excel 2007 XML'), '.ppt': ('pptx','Impress MS PowerPoint 2007 XML'), '.rtf': ('docx','MS Word 2007 XML')}
-
+          
           class ReadError(Exception): pass
-
+          
           def normalize(text):
               return unicodedata.normalize('NFKC', text).replace('\x00','').strip()
-
+          
           def contains_english(text):
               # Extraction smoke test only, not a claim that a word is a recruitment field.
               return bool(ENGLISH.search(normalize(text)))
-
+          
           def unzip(data):
               z = zipfile.ZipFile(io.BytesIO(data))
               items = z.infolist()
@@ -78,9 +78,9 @@ jobs:
               if any(i.flag_bits & 1 for i in items):
                   z.close(); raise ReadError('encrypted archive')
               return z
-
+          
           def local(tag): return tag.rsplit('}',1)[-1]
-
+          
           def paragraphs(xml):
               root = ET.fromstring(xml)
               output = []
@@ -94,7 +94,7 @@ jobs:
                   line = collect(p)
                   if line.strip(): output.append(line)
               return '\n'.join(output)
-
+          
           def ocr_image(data):
               with Image.open(io.BytesIO(data)) as im:
                   if im.width * im.height > 40_000_000: raise ReadError('image pixel limit')
@@ -109,7 +109,7 @@ jobs:
                           if r.returncode: raise ReadError('OCR failed')
                           parts.append(r.stdout.decode('utf-8',errors='strict'))
                   return '\n'.join(parts)
-
+          
           def pdf_text(data):
               parts=[]
               with fitz.open(stream=data,filetype='pdf') as doc:
@@ -122,7 +122,7 @@ jobs:
                       if len(text.strip()) < 15 or page.get_images(full=True):
                           parts.append(ocr_image(page.get_pixmap(dpi=250).tobytes('png')))
               return '\n'.join(parts)
-
+          
           def hwp_records(data):
               pos=0; lines=[]
               while pos < len(data):
@@ -149,13 +149,13 @@ jobs:
                           cleaned.extend(payload[j:j+2]); j+=2
                   lines.append(cleaned.decode('utf-16le',errors='replace').strip())
               return '\n'.join(lines)
-
+          
           def inflate(data):
               obj=zlib.decompressobj(-15)
               out=obj.decompress(data,MAX_EXPANDED+1)
               if len(out)>MAX_EXPANDED or obj.unconsumed_tail or not obj.eof: raise ReadError('invalid or oversized compressed HWP stream')
               return out
-
+          
           def hwp_text(data):
               import olefile
               with olefile.OleFileIO(io.BytesIO(data)) as ole:
@@ -170,7 +170,7 @@ jobs:
                       raw=ole.openstream(x).read()
                       parts.append(hwp_records(inflate(raw) if flags&1 else raw))
                   return '\n'.join(parts)
-
+          
           def convert(src, target, filt, directory):
               directory=Path(directory); directory.mkdir(parents=True,exist_ok=True)
               profile=directory/'lo-profile'
@@ -178,7 +178,7 @@ jobs:
               out=directory/(Path(src).stem+'.'+target)
               if r.returncode or not out.exists() or not out.stat().st_size: raise ReadError('LibreOffice conversion failed: '+Path(src).suffix)
               return out
-
+          
           def extract(name,data,depth=0):
               ext=Path(name).suffix.lower()
               if not data or len(data)>MAX_BYTES or depth>3: raise ReadError('empty, oversized or deeply nested file')
@@ -231,12 +231,12 @@ jobs:
               text=normalize(text)
               if not text or not any(c.isalnum() for c in text): raise ReadError('no readable text')
               return text
-
-
+          
+          
           import json, time, datetime, sys
           from zoneinfo import ZoneInfo
           from urllib.parse import urlencode
-
+          
           STATE = Path('alert-state.json')
           KST = ZoneInfo('Asia/Seoul')
           TODAY = datetime.datetime.now(KST).date()
@@ -246,7 +246,7 @@ jobs:
           LIVE = MODE == 'live'
           S = requests.Session()
           S.headers['User-Agent'] = 'Mozilla/5.0 (compatible; SejongEnglishAlert/1.0)'
-
+          
           # A keyword alone is not enough: locate a recruitment field or a clear title.
           FIELD = re.compile(r'(?:모집|채용|위탁|선발)\s*(?:분야|과목|프로그램(?:명)?|강좌(?:명)?|부문|영역|종목|인원|대상)|(?:프로그램|강좌|과목|강의|부서)\s*명', re.I)
           OTHER_SECTION = re.compile(r'^\s*(?:\d{1,2}\s*[.)．]|[가-하]\s*[.)])\s*(?:지원|응시|자격|계약|접수|서류|전형|심사|선정|일정|제출|기타|유의|문의|모집\s*(?:일정|기간|절차|방법|조건|세부|공고)|강사료|운영\s*(?:기간|방법|안내))')
@@ -256,8 +256,8 @@ jobs:
           ELEMENTARY = re.compile(r'초등학교|초등\s*(?:방과후|늘봄|학교)|(?:^|[\s(\[])(?!(?:최초|당초|기초|애초|초초)\b)[가-힣]{2,}초(?=\s|[()\[\]·,./]|$)')
           OTHER_SCHOOL = re.compile(r'중학교|고등학교|유치원|어린이집|대학교|특수학교|[가-힣]{2,}(?:중|고)(?=\s+(?:방과후|늘봄|강사|개인위탁|외부강사|모집))')
           SUBJECT = re.compile(r'^(?:(?:초등|어린이|아동|생활|실용|기초|창의|재미있는|놀이|원어민|방과후|늘봄|맞춤형|저학년|고학년|신나는|즐거운|독서|뮤지컬)\s*)*(?:영\s*어|파\s*닉\s*스|잉\s*글\s*리\s*시|english\b|phonics\b)(?:[가-힣A-Za-z0-9\s()ⅠⅡⅢ·+&-]{0,24})$',re.I)
-
-
+          
+          
           def scope(title, texts=()):
               if ELEMENTARY.search(title) and OTHER_SCHOOL.search(title): return 'unknown'
               if OTHER_SCHOOL.search(title): return 'other'
@@ -266,12 +266,12 @@ jobs:
               if ELEMENTARY.search(sample) and not OTHER_SCHOOL.search(sample): return 'elementary'
               if OTHER_SCHOOL.search(sample) and not ELEMENTARY.search(sample): return 'other'
               return 'unknown'
-
-
+          
+          
           def clean_line(s):
               return re.sub(r'[\u0000-\u001f\ue000-\uf8ff]', ' ', normalize(s)).strip()
-
-
+          
+          
           def field_match(line):
               if not ENGLISH.search(line) or NOT_FIELD.search(line): return False
               line = FIELD.sub('', line)
@@ -285,8 +285,8 @@ jobs:
               # Handles flattened lists with a subject and an adjacent number of vacancies.
               if re.search(r'(?:^|[\s(\[|,])(?:[가-힣]{0,8})?(?:영\s*어|파\s*닉\s*스|english\b|phonics\b)[가-힣A-Za-z\s]{0,16}\s*\d+\s*명',line,re.I): return True
               return False
-
-
+          
+          
           def classify(title, texts):
               if re.search(r'합격자\s*발표|선정\s*결과|모집\s*취소|채용\s*취소',title): return 'no'
               # Explicit recruitment titles, including a subject in parentheses after 공고.
@@ -313,8 +313,121 @@ jobs:
                           ambiguous=True
                       if active: active-=1
               return 'review' if ambiguous else 'no'
-
-
+          
+          
+          # Only infer weekdays from a recruitment table/row, not from application or interview dates.
+          WEEK = '월화수목금토일'
+          AVAILABLE = set('목금')
+          COUNT = re.compile(r'^\d{1,2}\s*(?:명|인)?$')
+          DAY_LABEL = re.compile(r'^(?:(?:수업|운영|강의)\s*)?요일\s*[:：]?\s*')
+          DAY_TOKEN = r'[월화수목금토일](?:요일)?'
+          DAY_SEQ = re.compile(rf'{DAY_TOKEN}(?:(?:\s*[,，/·ㆍ、&+및과와]\s*|\s+|(?=[월화수목금토일])){DAY_TOKEN})*')
+          FLEX = re.compile(r'협의|조정\s*가능|선택|택\s*1|미정|추후|변경\s*가능|또는|혹은')
+          END_TABLE = re.compile(r'^\s*(?:\d{1,2}\s*[.)．]|[가-하]\s*[.)])\s*(?:지원|응시|자격|계약|접수|서류|전형|심사|선정|일정|제출|기타|유의|문의|모집\s*(?:일정|기간|절차|방법|조건|세부|공고)|강사료|운영\s*(?:기간|방법|안내))|^\s*[*※]\s*(?:강사료|강사비)|^\s*(?:붙임|서식|별첨)')
+          
+          def day_cell(s):
+              s=DAY_LABEL.sub('',clean_line(s)).strip(' ()[]')
+              s=re.sub(r'^매주\s*','',s)
+              if not s: return None
+              if FLEX.search(s):
+                  # Accept only a short cell about scheduling, not an arbitrary sentence.
+                  return ('flex',set()) if len(s)<=32 and (re.search(DAY_TOKEN,s) or re.fullmatch(r'(?:요일\s*)?(?:협의(?:\s*가능)?|미정|추후\s*협의|조정\s*가능)',s)) else None
+              if not DAY_SEQ.fullmatch(s): return None
+              return ('fixed',set(re.findall(r'([월화수목금토일])(?:요일)?',s)))
+          
+          def english_subject(s):
+              s=clean_line(s).strip(' ()[]')
+              return bool(SUBJECT.fullmatch(s) and not NOT_FIELD.search(s))
+          
+          def schedule(title,texts):
+              # (subject, fixed-day set, uncertain) gathered only when linked to a subject.
+              records=[]; unresolved=set()
+              for name,text in texts:
+                  if FORM.search(name) and not re.search(r'공고|모집|채용',name): continue
+                  lines=[clean_line(x) for x in text.splitlines() if clean_line(x)]
+                  active=False; table=False; current=None; doc_records=[]; seen_english=set()
+                  def finish():
+                      nonlocal current
+                      if current and current['english']:
+                          doc_records.append((current['subject'],set(current['days']),current['uncertain']))
+                      current=None
+                  def add_day(obj,d):
+                      if d[0]=='flex': obj['uncertain']=True
+                      else: obj['days'].update(d[1])
+                  for i,line in enumerate(lines):
+                      if END_TABLE.search(line):
+                          finish(); active=False; table=False; continue
+                      if FIELD.search(line) and len(line)<180 and not NOT_FIELD.search(line): active=True
+                      # Explicit table headers: HWP vertical cells, spreadsheets and PDF rows.
+                      if '요일' in line and (active or re.search(r'프로그램|강좌|과목|모집인원',line)):
+                          if re.search(r'프로그램|강좌|과목|모집인원|^요일$',line):
+                              active=True; table=True
+                      if not active: continue
+                      cells=[clean_line(x) for x in re.split(r'\s*\|\s*|\t|\s{2,}',line)]
+                      if len(cells)>1 and any(english_subject(c) for c in cells):
+                          finish()
+                          for j,c in enumerate(cells):
+                              if not english_subject(c): continue
+                              seen_english.add(c)
+                              tail=cells[j+1:]
+                              # Do not scan arbitrary distant cells: adjacent day, or vacancy then day.
+                              tail=[v for v in tail if v]
+                              if tail and COUNT.fullmatch(tail[0]): tail=tail[1:]
+                              d=day_cell(tail[0]) if tail else None
+                              if d:
+                                  current={'subject':c,'english':True,'days':set(),'uncertain':False}; add_day(current,d)
+                              else: unresolved.add(c)
+                          continue
+                      if len(cells)>1 and table:
+                          vals=[v for v in cells if v]
+                          # A clearly identifiable new non-English subject row ends the old one.
+                          if len(vals)>=3 and not day_cell(vals[0]) and not COUNT.fullmatch(vals[0]) and COUNT.fullmatch(vals[1]) and day_cell(vals[2]):
+                              finish(); continue
+                          # Otherwise a weekday in a continuation row may be another mandatory class.
+                          if current and current['english']:
+                              for v in vals:
+                                  d=day_cell(v)
+                                  if d: add_day(current,d)
+                          continue
+                      # Vertical tables: subject / vacancy / weekday. Next such row ends this subject.
+                      if table and i+2<len(lines) and not COUNT.fullmatch(line) and not day_cell(line) and COUNT.fullmatch(lines[i+1]) and day_cell(lines[i+2]):
+                          finish(); is_eng=english_subject(line)
+                          current={'subject':line,'english':is_eng,'days':set(),'uncertain':False}
+                          if is_eng: seen_english.add(line)
+                          add_day(current,day_cell(lines[i+2])); continue
+                      # A separate subject line without a recognizable following schedule is ambiguous.
+                      if english_subject(line):
+                          finish(); seen_english.add(line); unresolved.add(line); continue
+                      # Additional weekday cells for B/C groups in the same HWP table.
+                      if current and table:
+                          d=day_cell(line)
+                          if d: add_day(current,d)
+                      # Direct explicit subject: weekday, with no other field present.
+                      if table and not current:
+                          m=re.fullmatch(r'(.{1,45}?)\s*[:：]\s*(.{1,32})',line)
+                          if m and english_subject(m[1]) and day_cell(m[2]):
+                              seen_english.add(m[1]); current={'subject':m[1],'english':True,'days':set(),'uncertain':False};add_day(current,day_cell(m[2]))
+                  finish()
+                  records.extend(doc_records)
+              # Group repeated appearances of the same subject. Contradictory readings get review.
+              by_subject={}
+              for subject,days,uncertain in records:
+                  by_subject.setdefault(subject,[]).append((days,uncertain))
+              matches=[]; conflicts=[]; unknown=[]
+              for subject,values in by_subject.items():
+                  distinct={frozenset(days) for days,u in values if days}
+                  if any(u or not days for days,u in values) or len(distinct)!=1:
+                      unknown.append(subject);continue
+                  days=set(next(iter(distinct)))
+                  label=subject+' '+ '·'.join(d for d in WEEK if d in days)
+                  if days<=AVAILABLE: matches.append(label)
+                  else: conflicts.append(label)
+              unknown.extend(sorted(unresolved-set(by_subject)))
+              if matches: return 'match', ' / '.join(matches)
+              if unknown or not conflicts: return 'unknown', '요일 미기재·협의 또는 확인 필요'
+              return 'conflict',' / '.join(conflicts)
+          
+          
           def entries(soup):
               rows=[]
               for a in soup.select('#pstListTable a.pstInfoBtn[data-id]'):
@@ -329,8 +442,8 @@ jobs:
                   rows.append({'id':ident,'title':title,'date':day.isoformat()})
               if not rows: raise ReadError('board posts not found')
               return rows
-
-
+          
+          
           def list_posts(cutoff):
               r=S.get(BOARD,timeout=25); r.raise_for_status()
               soup=BeautifulSoup(r.content,'html.parser'); collected={}; page=1
@@ -352,12 +465,12 @@ jobs:
                   soup=new;page+=1;time.sleep(.4)
               print('BOARD: pages',page,'posts',len(collected),'cutoff',cutoff.isoformat(),flush=True)
               return list(collected.values())
-
-
+          
+          
           def detail_link(p):
               return DETAIL+'?'+urlencode({'mi':'1137','bbsId':'1067','pstSn':p['id']})
-
-
+          
+          
           def attachment_parts(name,data,depth=0):
               if Path(name).suffix.lower()!='.zip':
                   try: return [(name,extract(name,data,depth))],[]
@@ -374,8 +487,8 @@ jobs:
                           parts.extend(pp);errors.extend(ee)
               except Exception: errors.append('zip unreadable')
               return parts,errors
-
-
+          
+          
           def fetch_post(p):
               fields={'bbsId':'1067','mi':'1137','pstSn':p['id'],'listCo':'10','searchType':'all','searchValue':''}
               r=S.post(DETAIL,data=fields,headers={'Referer':BOARD,'Origin':BASE},timeout=25);r.raise_for_status()
@@ -411,19 +524,24 @@ jobs:
                       print('  READ',i+1,Path(name).suffix.lower(),'FAILED',type(e).__name__,flush=True)
                   time.sleep(.3)
               return texts,errors
-
-
+          
+          
           def check_post(p):
-              if scope(p['title'])=='other': return 'other',[]
+              if scope(p['title'])=='other': return 'other',[],''
               texts,errors=fetch_post(p)
               sc=scope(p['title'],[t for _,t in texts]); result=classify(p['title'],texts)
-              if sc=='other': return 'other',[]
-              if sc=='unknown': return 'review',['school type uncertain']+errors
-              if result=='yes': return 'yes',errors
-              if errors: return 'retry',errors
-              return result,[]
-
-
+              if sc=='other': return 'other',[],''
+              if sc=='unknown': return 'review',['school type uncertain']+errors,''
+              if result=='yes':
+                  day_status,days=schedule(p['title'],texts)
+                  if errors: return 'retry',errors,days
+                  if day_status=='match': return 'yes',[],days
+                  if day_status=='conflict': return 'conflict',[],days
+                  return 'review',['weekday uncertain'],days
+              if errors: return 'retry',errors,''
+              return result,[],''
+          
+          
           def save_state(state):
               STATE.write_text(json.dumps(state,ensure_ascii=False,indent=2,sort_keys=True)+'\n',encoding='utf-8')
               subprocess.run(['git','add',str(STATE)],check=True)
@@ -432,20 +550,20 @@ jobs:
               if changed!=1:raise RuntimeError('git diff failed')
               subprocess.run(['git','commit','-m','Update alert checkpoint [skip ci]'],check=True,stdout=subprocess.DEVNULL)
               subprocess.run(['git','push','origin','HEAD:main'],check=True,stdout=subprocess.DEVNULL)
-
-
+          
+          
           def send(p,warning=False):
               hook=os.environ.get('DISCORD_WEBHOOK_URL','')
               if not re.fullmatch(r'https://discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9._-]+',hook): raise ReadError('webhook secret missing or invalid')
-              heading='⚠️ 자동 판독 확인 필요 (영어 모집 확정 아님)' if warning else '🔔 세종 초등학교 영어 강사 모집 공고'
+              heading='⚠️ 영어 모집·수업 요일 확인 필요' if warning else '🔔 세종 초등학교 목·금 영어 강사 모집 공고'
               # Only the public title/date and board link are sent. Suppress @everyone and user mentions.
-              message=f'{heading}\n**제목:** {p["title"]}\n**등록일:** {p["date"]}\n**게시글 번호:** {p["id"]}\n[공고 게시판]({BOARD})'
+              message=f'{heading}\n**제목:** {p["title"]}\n**등록일:** {p["date"]}\n**수업 요일:** {p.get("schedule") or "확인 필요"}\n**게시글 번호:** {p["id"]}\n[공고 게시판]({BOARD})'
               try:
                   r=requests.post(hook,params={'wait':'true'},json={'content':message[:1900],'allowed_mentions':{'parse':[]}},timeout=25)
                   if not 200<=r.status_code<300: raise ReadError('Discord HTTP '+str(r.status_code))
               except requests.RequestException: raise ReadError('Discord delivery error') from None
-
-
+          
+          
           def selftest():
               cases=[('가락초등학교 강사 모집 공고','2. 모집 분야 및 인원\n레고닥터\n창의수학\n3. 지원 자격\n영어 자격증 소지자 우대','no'),('가락초등학교 강사 모집 공고','2. 모집 분야 및 인원\n창의수학\n영어회화\n1명\n3. 지원 자격','yes'),('가락초등학교 강사 모집 공고','모집 분야 | 영어놀이 | 1명','yes'),('가락초등학교 강사 모집 공고','모집 분야\n영어 제외\n수학','no'),('나래초 방과후 개인위탁 외부강사 모집 재공고(영어회화 외 4개 강좌)','', 'yes'),('초등학교 강사 모집 공고','영어 능력 관련 문의','review'),('가락초등학교 강사 모집 공고','모집 분야\n파닉스\n1명','yes'),('가락초등학교 강사 모집 공고','모집 분야\n영어회화 1명 월 14:00','yes')]
               for title,text,want in cases:
@@ -459,8 +577,18 @@ jobs:
               assert scope('새롬중학교 강사 모집')=='other'
               assert classify('가락초등학교 강사 모집',[('지원서.docx','모집 분야\n영어')])=='no'
               print('CLASSIFIER FIXTURES PASSED',len(cases)+7,flush=True)
-
-
+              day_cases=[
+                  ('목','match'),('금','match'),('목,금','match'),('목요일 및 금요일','match'),('월,금','conflict'),('화,목','conflict'),('수','conflict'),('요일 협의','unknown'),('미정','unknown')]
+              for d,want in day_cases:
+                  t='1. 모집 분야 및 인원\n프로그램\n모집인원\n요일\n영어회화\n1\n'+d+'\nA\n14:00~14:40\n수학\n1\n목\n2. 지원 자격\n면접 금요일'
+                  got=schedule('가락초 강사 모집',[('notice.hwp',t)])[0]
+                  assert got==want,(d,got,want)
+              assert schedule('',[('n.xlsx','모집 분야 | 모집인원 | 요일\n영어회화 | 1 | 목,금\n수학 | 1 | 월')])[0]=='match'
+              assert schedule('',[('n.hwp','모집 분야\n영어회화\n1명\n수학\n1명\n금\n2. 모집 일정\n면접 목요일')])[0]=='unknown'
+              assert schedule('',[('n.hwp','모집 분야\n프로그램\n요일\n영어회화\n1명\n목\nA반\n금\nB반\n월\nC반\n수학\n1명\n금')])[0]=='conflict'
+              print('WEEKDAY FIXTURES PASSED',len(day_cases)+3,flush=True)
+          
+          
           def run():
               selftest()
               if LIVE and not os.environ.get('DISCORD_WEBHOOK_URL'): raise ReadError('webhook secret not configured')
@@ -478,11 +606,12 @@ jobs:
               totals={}; failed=False
               for p in sorted(candidates.values(),key=lambda p:(p['date'],p['id'])):
                   old=state['posts'].get(p['id'],{})
-                  if old.get('status') in {'yes','no','other','review'}: continue
+                  if LIVE and old.get('status') in {'yes','no','other','review','conflict'}: continue
                   print('POST',p['id'],p['date'],p['title'],flush=True)
-                  try: status,errors=check_post(p)
-                  except Exception as e: status,errors='retry',[type(e).__name__]
-                  print('  RESULT',status,'; issues',len(errors),flush=True)
+                  try: status,errors,days=check_post(p)
+                  except Exception as e: status,errors,days='retry',[type(e).__name__],''
+                  if days: p['schedule']=days
+                  print('  RESULT',status,'; issues',len(errors),'; schedule',days,flush=True)
                   totals[status]=totals.get(status,0)+1
                   if not LIVE: continue
                   entry={'status':status,'attempts':old.get('attempts',0)+1,'post':p,'warned':old.get('warned',False)}
@@ -498,13 +627,6 @@ jobs:
                   # Persist each sent notification promptly to reduce repeated delivery after crashes.
                   if status=='yes' or (entry['warned'] and not old.get('warned')): save_state(state)
                   time.sleep(.5)
-              # Optional older English-positive real example from the saved board; no Discord transmission.
-              if not LIVE:
-                  p={'id':'170203','title':'2026학년도 나래초 방과후 개인위탁 외부강사 모집 재공고(영어회화 외 4개 강좌)','date':'2026-01-12'}
-                  try:
-                      texts,errors=fetch_post(p)
-                      print('REAL POSITIVE CONTROL:',classify('',[x for x in texts if x[0]!='body']),'; attachment count',len(texts)-1,'; errors',len(errors),flush=True)
-                  except Exception as e: print('REAL POSITIVE CONTROL UNAVAILABLE:',type(e).__name__,flush=True)
               if LIVE:
                   # Do not advance date on a delivery failure, but keep completed decisions.
                   if not failed:state['last_scan']=TODAY.isoformat()
@@ -512,7 +634,7 @@ jobs:
               print('SUMMARY',json.dumps(totals,ensure_ascii=False),'MODE',MODE,flush=True)
               if failed:raise ReadError('delivery error; checkpoint retained')
               print('MONITOR RUN COMPLETE',flush=True)
-
+          
           if __name__=='__main__':
               try:run()
               except Exception as e:
