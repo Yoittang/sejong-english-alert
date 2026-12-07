@@ -1,0 +1,39 @@
+name: Discord notification test
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send Discord notification
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import json
+          import urllib.request
+
+          url = os.environ["DISCORD_WEBHOOK_URL"]
+          message = {
+              "content": "🔔 세종 영어강사 알리미 연결 성공!\n디스코드 알림 발송 테스트입니다.",
+              "allowed_mentions": {"parse": []}
+          }
+
+          req = urllib.request.Request(
+              url,
+              data=json.dumps(message).encode("utf-8"),
+              headers={"Content-Type": "application/json", "User-Agent": "SejongEnglishAlert/1.0"},
+              method="POST"
+          )
+
+          try:
+              with urllib.request.urlopen(req, timeout=20) as response:
+                  print("PASS: Discord notification sent")
+          except Exception:
+              raise SystemExit("FAIL: Discord notification failed") from None
+          PY
