@@ -1,0 +1,522 @@
+name: Sejong English teacher alert
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Preview only or send real alerts
+        type: choice
+        default: preview
+        options:
+          - preview
+          - live
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+permissions:
+  contents: write
+concurrency:
+  group: sejong-english-alert
+  cancel-in-progress: false
+jobs:
+  monitor:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.ENABLE_ALERT == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Install document readers and OCR
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libreoffice-writer libreoffice-calc libreoffice-impress tesseract-ocr tesseract-ocr-kor tesseract-ocr-eng fonts-noto-cjk
+          python3 -m venv /tmp/sejong-monitor-venv
+          /tmp/sejong-monitor-venv/bin/pip install requests beautifulsoup4 olefile pymupdf pillow openpyxl
+      - name: Scan recruitment posts
+        env:
+          ALERT_MODE: ${{ github.event_name == 'schedule' && 'live' || inputs.mode || 'preview' }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          /tmp/sejong-monitor-venv/bin/python -u - <<'PYCODE'
+          """Manual document reader validation; does not send Discord messages or schedule runs."""
+          import io, os, re, struct, subprocess, tempfile, unicodedata, zipfile, zlib
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+
+          import requests
+          from bs4 import BeautifulSoup
+          import pymupdf as fitz
+          from PIL import Image
+          import openpyxl
+
+          MAX_BYTES = 30 * 1024 * 1024
+          MAX_EXPANDED = 120 * 1024 * 1024
+          MAX_MEMBERS = 3000
+          MAX_PAGES = 60
+          BASE = 'https://sssc.sje.go.kr'
+          BOARD = BASE + '/sssc/pt/pst/selectPstList.do?mi=1137&bbsId=1067'
+          ENGLISH = re.compile(r'영\s*어|파\s*닉\s*스|잉\s*글\s*리\s*시|\benglish\b|\bphonics\b', re.I)
+          IMAGE_EXT = {'.jpg','.jpeg','.png','.bmp','.tif','.tiff','.webp'}
+          LEGACY = {'.doc': ('docx','MS Word 2007 XML'), '.xls': ('xlsx','Calc MS Excel 2007 XML'), '.ppt': ('pptx','Impress MS PowerPoint 2007 XML'), '.rtf': ('docx','MS Word 2007 XML')}
+
+          class ReadError(Exception): pass
+
+          def normalize(text):
+              return unicodedata.normalize('NFKC', text).replace('\x00','').strip()
+
+          def contains_english(text):
+              # Extraction smoke test only, not a claim that a word is a recruitment field.
+              return bool(ENGLISH.search(normalize(text)))
+
+          def unzip(data):
+              z = zipfile.ZipFile(io.BytesIO(data))
+              items = z.infolist()
+              if len(items) > MAX_MEMBERS or sum(i.file_size for i in items) > MAX_EXPANDED:
+                  z.close(); raise ReadError('archive size limit')
+              if any(i.flag_bits & 1 for i in items):
+                  z.close(); raise ReadError('encrypted archive')
+              return z
+
+          def local(tag): return tag.rsplit('}',1)[-1]
+
+          def paragraphs(xml):
+              root = ET.fromstring(xml)
+              output = []
+              for p in root.iter():
+                  if local(p.tag) != 'p': continue
+                  def collect(n):
+                      if n is not p and local(n.tag) == 'p': return ''
+                      if local(n.tag) == 't': return n.text or ''
+                      if local(n.tag) in {'tab','lineBreak','br'}: return ' '
+                      return ''.join(collect(c) for c in n)
+                  line = collect(p)
+                  if line.strip(): output.append(line)
+              return '\n'.join(output)
+
+          def ocr_image(data):
+              with Image.open(io.BytesIO(data)) as im:
+                  if im.width * im.height > 40_000_000: raise ReadError('image pixel limit')
+                  if getattr(im,'n_frames',1) > MAX_PAGES: raise ReadError('image page limit')
+                  parts=[]
+                  for i in range(getattr(im,'n_frames',1)):
+                      im.seek(i)
+                      with tempfile.TemporaryDirectory() as d:
+                          p = Path(d)/'scan.png'
+                          im.convert('RGB').save(p)
+                          r = subprocess.run(['tesseract',str(p),'stdout','-l','kor+eng','--psm','6'], capture_output=True,timeout=60)
+                          if r.returncode: raise ReadError('OCR failed')
+                          parts.append(r.stdout.decode('utf-8',errors='strict'))
+                  return '\n'.join(parts)
+
+          def pdf_text(data):
+              parts=[]
+              with fitz.open(stream=data,filetype='pdf') as doc:
+                  if doc.needs_pass: raise ReadError('password protected PDF')
+                  if not 0 < len(doc) <= MAX_PAGES: raise ReadError('PDF page limit')
+                  for page in doc:
+                      text=page.get_text('text',sort=True)
+                      parts.append(text)
+                      # Also OCR mixed image/text pages so a scanned table is not ignored.
+                      if len(text.strip()) < 15 or page.get_images(full=True):
+                          parts.append(ocr_image(page.get_pixmap(dpi=250).tobytes('png')))
+              return '\n'.join(parts)
+
+          def hwp_records(data):
+              pos=0; lines=[]
+              while pos < len(data):
+                  if len(data)-pos < 4: raise ReadError('truncated HWP record')
+                  header=struct.unpack_from('<I',data,pos)[0]; pos+=4
+                  tag=header & 0x3ff; size=header>>20
+                  if size==0xfff:
+                      if len(data)-pos < 4: raise ReadError('truncated HWP extended record')
+                      size=struct.unpack_from('<I',data,pos)[0]; pos+=4
+                  if size>len(data)-pos: raise ReadError('invalid HWP record length')
+                  payload=data[pos:pos+size]; pos+=size
+                  if tag != 67: continue  # HWPTAG_PARA_TEXT
+                  if len(payload)%2: raise ReadError('invalid HWP UTF-16 record')
+                  cleaned=bytearray(); j=0
+                  while j<len(payload):
+                      c=struct.unpack_from('<H',payload,j)[0]
+                      # HWP inline/extended controls consume eight UTF-16 code units.
+                      if c in {1,2,3,4,5,6,7,8,9,11,12,14,15,16,17,18,21,22,23}:
+                          if c==9: cleaned.extend(b' \x00')
+                          j+=16
+                      elif c<32:
+                          cleaned.extend(b'\n\x00' if c in {10,13} else b' \x00'); j+=2
+                      else:
+                          cleaned.extend(payload[j:j+2]); j+=2
+                  lines.append(cleaned.decode('utf-16le',errors='replace').strip())
+              return '\n'.join(lines)
+
+          def inflate(data):
+              obj=zlib.decompressobj(-15)
+              out=obj.decompress(data,MAX_EXPANDED+1)
+              if len(out)>MAX_EXPANDED or obj.unconsumed_tail or not obj.eof: raise ReadError('invalid or oversized compressed HWP stream')
+              return out
+
+          def hwp_text(data):
+              import olefile
+              with olefile.OleFileIO(io.BytesIO(data)) as ole:
+                  header=ole.openstream('FileHeader').read()
+                  if not header.startswith(b'HWP Document File') or len(header)<40: raise ReadError('not HWP 5')
+                  flags=struct.unpack_from('<I',header,36)[0]
+                  if flags & 6: raise ReadError('encrypted/distribution HWP')
+                  sections=sorted((x for x in ole.listdir() if len(x)==2 and x[0]=='BodyText' and re.fullmatch(r'Section\d+',x[1])),key=lambda x:int(x[1][7:]))
+                  if not sections: raise ReadError('no HWP body sections')
+                  parts=[]
+                  for x in sections:
+                      raw=ole.openstream(x).read()
+                      parts.append(hwp_records(inflate(raw) if flags&1 else raw))
+                  return '\n'.join(parts)
+
+          def convert(src, target, filt, directory):
+              directory=Path(directory); directory.mkdir(parents=True,exist_ok=True)
+              profile=directory/'lo-profile'
+              r=subprocess.run(['libreoffice','-env:UserInstallation='+profile.resolve().as_uri(),'--headless','--convert-to',f'{target}:{filt}','--outdir',str(directory),str(src)],capture_output=True,timeout=90)
+              out=directory/(Path(src).stem+'.'+target)
+              if r.returncode or not out.exists() or not out.stat().st_size: raise ReadError('LibreOffice conversion failed: '+Path(src).suffix)
+              return out
+
+          def extract(name,data,depth=0):
+              ext=Path(name).suffix.lower()
+              if not data or len(data)>MAX_BYTES or depth>3: raise ReadError('empty, oversized or deeply nested file')
+              if ext=='.hwp': text=hwp_text(data)
+              elif ext=='.pdf': text=pdf_text(data)
+              elif ext in IMAGE_EXT: text=ocr_image(data)
+              elif ext in LEGACY:
+                  target,filt=LEGACY[ext]
+                  with tempfile.TemporaryDirectory() as d:
+                      src=Path(d)/('source'+ext); src.write_bytes(data)
+                      out=convert(src,target,filt,Path(d)/'converted')
+                      text=extract(out.name,out.read_bytes(),depth+1)
+              elif ext in {'.docx','.pptx','.hwpx','.xlsx','.xlsm'}:
+                  with unzip(data) as z:
+                      names=z.namelist()
+                      if ext=='.docx': members=[n for n in names if re.fullmatch(r'word/(document|header\d+|footer\d+|footnotes|endnotes)\.xml',n)]
+                      elif ext=='.pptx': members=[n for n in names if re.fullmatch(r'ppt/slides/slide\d+\.xml',n)]
+                      elif ext=='.hwpx': members=[n for n in names if re.fullmatch(r'Contents/section\d+\.xml',n,re.I)]
+                      else: members=[]
+                      if ext in {'.xlsx','.xlsm'}:
+                          wb=openpyxl.load_workbook(io.BytesIO(data),read_only=True,data_only=True,keep_links=False)
+                          lines=[]; cell_count=0
+                          try:
+                              for ws in wb.worksheets:
+                                  if (ws.max_row or 0)*(ws.max_column or 0)>200000: raise ReadError('spreadsheet cell limit')
+                                  for row in ws.iter_rows(values_only=True):
+                                      cell_count+=len(row)
+                                      if cell_count>200000: raise ReadError('spreadsheet cell limit')
+                                      lines.append(' | '.join(str(v) for v in row if v is not None))
+                          finally: wb.close()
+                          text='\n'.join(lines)
+                      else:
+                          if not members: raise ReadError('missing document XML')
+                          text='\n'.join(paragraphs(z.read(n)) for n in members)
+              elif ext=='.zip':
+                  with unzip(data) as z:
+                      members=[i for i in z.infolist() if not i.is_dir() and not i.filename.startswith('__MACOSX/') and not Path(i.filename).name.startswith('.')]
+                      if not members or len(members)>100: raise ReadError('empty or too many ZIP files')
+                      text='\n'.join(extract(i.filename,z.read(i),depth+1) for i in members)
+              elif ext in {'.txt','.csv','.html','.htm'}:
+                  for enc in ('utf-8-sig','utf-16','cp949') if data.startswith((b'\xff\xfe',b'\xfe\xff')) else ('utf-8-sig','cp949'):
+                      try: text=data.decode(enc); break
+                      except UnicodeError: continue
+                  else: raise ReadError('unknown text encoding')
+                  if ext in {'.html','.htm'}:
+                      soup=BeautifulSoup(text,'html.parser')
+                      for tag in soup(['script','style','noscript']): tag.decompose()
+                      text=soup.get_text('\n',strip=True)
+              else: raise ReadError('unsupported extension '+ext)
+              text=normalize(text)
+              if not text or not any(c.isalnum() for c in text): raise ReadError('no readable text')
+              return text
+
+
+          import json, time, datetime, sys
+          from zoneinfo import ZoneInfo
+          from urllib.parse import urlencode
+
+          STATE = Path('alert-state.json')
+          KST = ZoneInfo('Asia/Seoul')
+          TODAY = datetime.datetime.now(KST).date()
+          DETAIL = BASE + '/sssc/pt/pst/selectPstInfo.do'
+          CHECK = BASE + '/sssc/pt/pst/fileDownChk.do'
+          MODE = os.environ.get('ALERT_MODE', 'preview')
+          LIVE = MODE == 'live'
+          S = requests.Session()
+          S.headers['User-Agent'] = 'Mozilla/5.0 (compatible; SejongEnglishAlert/1.0)'
+
+          # A keyword alone is not enough: locate a recruitment field or a clear title.
+          FIELD = re.compile(r'(?:모집|채용|위탁|선발)\s*(?:분야|과목|프로그램(?:명)?|강좌(?:명)?|부문|영역|종목|인원|대상)|(?:프로그램|강좌|과목|강의|부서)\s*명', re.I)
+          OTHER_SECTION = re.compile(r'^\s*(?:\d{1,2}\s*[.)．]|[가-하]\s*[.)])\s*(?:지원|응시|자격|계약|접수|서류|전형|심사|선정|일정|제출|기타|유의|문의|모집\s*(?:일정|기간|절차|방법|조건|세부|공고)|강사료|운영\s*(?:기간|방법|안내))')
+          FORM = re.compile(r'지원서|제안서|동의서|이력서|자기소개서|서약서|신청서|평가표|심사표|수업계획서|운영계획서')
+          NOT_FIELD = re.compile(r'제외|미모집|모집\s*하지|모집\s*안\s*함|모집\s*없|채용\s*없|불가|취소|자격증|자격요건|지원\s*자격|우대|성적|어학\s*능력|어학\s*점수|영어\s*가능자|예\s*[:：]|예시|예를\s*들어|작성\s*방법|작성\s*예|기재|합격자|계약\s*완료|모집\s*완료|마감\s*완료')
+          RECRUIT = re.compile(r'모집|채용|공고|위탁|강사|선발')
+          ELEMENTARY = re.compile(r'초등학교|초등\s*(?:방과후|늘봄|학교)|(?:^|[\s(\[])(?!(?:최초|당초|기초|애초|초초)\b)[가-힣]{2,}초(?=\s|[()\[\]·,./]|$)')
+          OTHER_SCHOOL = re.compile(r'중학교|고등학교|유치원|어린이집|대학교|특수학교|[가-힣]{2,}(?:중|고)(?=\s+(?:방과후|늘봄|강사|개인위탁|외부강사|모집))')
+          SUBJECT = re.compile(r'^(?:(?:초등|어린이|아동|생활|실용|기초|창의|재미있는|놀이|원어민|방과후|늘봄|맞춤형|저학년|고학년|신나는|즐거운|독서|뮤지컬)\s*)*(?:영\s*어|파\s*닉\s*스|잉\s*글\s*리\s*시|english\b|phonics\b)(?:[가-힣A-Za-z0-9\s()ⅠⅡⅢ·+&-]{0,24})$',re.I)
+
+
+          def scope(title, texts=()):
+              if ELEMENTARY.search(title) and OTHER_SCHOOL.search(title): return 'unknown'
+              if OTHER_SCHOOL.search(title): return 'other'
+              if ELEMENTARY.search(title): return 'elementary'
+              sample='\n'.join(t[:1500] for t in texts)
+              if ELEMENTARY.search(sample) and not OTHER_SCHOOL.search(sample): return 'elementary'
+              if OTHER_SCHOOL.search(sample) and not ELEMENTARY.search(sample): return 'other'
+              return 'unknown'
+
+
+          def clean_line(s):
+              return re.sub(r'[\u0000-\u001f\ue000-\uf8ff]', ' ', normalize(s)).strip()
+
+
+          def field_match(line):
+              if not ENGLISH.search(line) or NOT_FIELD.search(line): return False
+              line = FIELD.sub('', line)
+              for cell in re.split(r'[|,，;/·•\t:：\n]|\s{2,}',line):
+                  cell=re.sub(r'^\s*(?:[\d]+[.)]|[가-하][.)]|[-*○●□▷▶])\s*','',cell).strip()
+                  cell=re.sub(r'\s*\d+\s*(?:명|개\s*반|개\s*강좌).*$', '', cell).strip()
+                  cell=re.sub(r'\s*\([^)]*(?:학년|대상|반|시간|요일)[^)]*\)\s*$', '',cell).strip(' ()[]{}<>')
+                  # Remove common flattened table columns after the subject.
+                  cell=re.split(r'\s+(?:[월화수목금토일](?:요일)?\s|[A-D]반\b|[1-6]학년|\d{1,2}:\d{2})',cell)[0].strip()
+                  if len(cell)<=45 and SUBJECT.fullmatch(cell): return True
+              # Handles flattened lists with a subject and an adjacent number of vacancies.
+              if re.search(r'(?:^|[\s(\[|,])(?:[가-힣]{0,8})?(?:영\s*어|파\s*닉\s*스|english\b|phonics\b)[가-힣A-Za-z\s]{0,16}\s*\d+\s*명',line,re.I): return True
+              return False
+
+
+          def classify(title, texts):
+              if re.search(r'합격자\s*발표|선정\s*결과|모집\s*취소|채용\s*취소',title): return 'no'
+              # Explicit recruitment titles, including a subject in parentheses after 공고.
+              if ENGLISH.search(title) and RECRUIT.search(title) and not NOT_FIELD.search(title):
+                  if re.search(r'(?:영\s*어|파\s*닉\s*스|english\b|phonics\b|잉\s*글\s*리\s*시)[가-힣A-Za-z\s]{0,18}\s*(?:강사|모집|채용|프로그램|강좌)',title,re.I) or re.search(r'[\[(][^\])]{0,80}(?:영\s*어|파\s*닉\s*스|english\b|phonics\b|잉\s*글\s*리\s*시)[^\])]{0,80}[\])]',title,re.I): return 'yes'
+              ambiguous=False
+              for name,text in texts:
+                  # Application templates alone do not establish a recruited subject.
+                  if FORM.search(name) and not re.search(r'공고|모집|채용',name): continue
+                  active=0
+                  for raw in text.splitlines():
+                      line=clean_line(raw)
+                      if not line: continue
+                      if re.match(r'^\s*(?:\[?서식|붙임|별첨)\s*\d*',line) and FORM.search(line): break
+                      if FORM.fullmatch(re.sub(r'\s+','',line)): break
+                      if OTHER_SECTION.search(line): active=0; continue
+                      if FIELD.search(line) and len(line)<180 and not NOT_FIELD.search(line): active=600
+                      elif re.match(r'^\s*\d{1,2}\s*[.)．]\s*[가-힣]',line) and not field_match(line): active=0
+                      if ENGLISH.search(line):
+                          if NOT_FIELD.search(line): continue
+                          if active and field_match(line): return 'yes'
+                          # A clear recruitment sentence also establishes a subject.
+                          if re.search(r'(?:영\s*어|파\s*닉\s*스|english\b|phonics\b|잉\s*글\s*리\s*시)[가-힣A-Za-z\s]{0,18}\s*(?:강사|지도\s*강사)\s*(?:를\s*)?(?:모집|채용)',line,re.I): return 'yes'
+                          ambiguous=True
+                      if active: active-=1
+              return 'review' if ambiguous else 'no'
+
+
+          def entries(soup):
+              rows=[]
+              for a in soup.select('#pstListTable a.pstInfoBtn[data-id]'):
+                  tr=a.find_parent('tr'); cells=tr.find_all('td',recursive=False)
+                  if len(cells)<4: raise ReadError('list columns changed')
+                  title=' '.join((a.find('p') or a).stripped_strings)
+                  date=cells[3].get_text(strip=True)
+                  try: day=datetime.datetime.strptime(date,'%Y.%m.%d').date()
+                  except ValueError: raise ReadError('unknown registration date') from None
+                  ident=a['data-id']
+                  if not ident.isdigit() or not title: raise ReadError('invalid list row')
+                  rows.append({'id':ident,'title':title,'date':day.isoformat()})
+              if not rows: raise ReadError('board posts not found')
+              return rows
+
+
+          def list_posts(cutoff):
+              r=S.get(BOARD,timeout=25); r.raise_for_status()
+              soup=BeautifulSoup(r.content,'html.parser'); collected={}; page=1
+              while True:
+                  rows=entries(soup)
+                  for post in rows: collected[post['id']]=post
+                  # One page containing older entries provides overlap with the previous scan.
+                  if min(p['date'] for p in rows)<cutoff.isoformat(): break
+                  num=soup.select_one('.pge_num span')
+                  if num and num.get_text(strip=True).isdigit() and page>=int(num.get_text(strip=True)): break
+                  if page>=30: raise ReadError('pagination limit; no checkpoint advanced')
+                  form=soup.select_one('form[name=pagingForm]')
+                  if not form: raise ReadError('paging form missing')
+                  data={i['name']:i.get('value','') for i in form.select('input[name]')}
+                  data['currPage']=str(page+1)
+                  r=S.post(BASE+'/sssc/pt/pst/selectPstList.do',data=data,headers={'Referer':BOARD,'Origin':BASE},timeout=25);r.raise_for_status()
+                  new=BeautifulSoup(r.content,'html.parser')
+                  if [p['id'] for p in entries(new)]==[p['id'] for p in rows]: raise ReadError('pagination repeated')
+                  soup=new;page+=1;time.sleep(.4)
+              print('BOARD: pages',page,'posts',len(collected),'cutoff',cutoff.isoformat(),flush=True)
+              return list(collected.values())
+
+
+          def detail_link(p):
+              return DETAIL+'?'+urlencode({'mi':'1137','bbsId':'1067','pstSn':p['id']})
+
+
+          def attachment_parts(name,data,depth=0):
+              if Path(name).suffix.lower()!='.zip':
+                  try: return [(name,extract(name,data,depth))],[]
+                  except Exception as e: return [],[Path(name).suffix.lower() or 'unknown']
+              if depth>=3 or len(data)>MAX_BYTES: return [],['zip depth or size limit']
+              parts=[]; errors=[]
+              try:
+                  with unzip(data) as z:
+                      members=[i for i in z.infolist() if not i.is_dir() and not i.filename.startswith('__MACOSX/') and not Path(i.filename).name.startswith('.')]
+                      if not members or len(members)>100: return [],['zip member limit']
+                      for i in members:
+                          if i.file_size>MAX_BYTES: errors.append('zip member size limit');continue
+                          pp,ee=attachment_parts(Path(i.filename).name,z.read(i),depth+1)
+                          parts.extend(pp);errors.extend(ee)
+              except Exception: errors.append('zip unreadable')
+              return parts,errors
+
+
+          def fetch_post(p):
+              fields={'bbsId':'1067','mi':'1137','pstSn':p['id'],'listCo':'10','searchType':'all','searchValue':''}
+              r=S.post(DETAIL,data=fields,headers={'Referer':BOARD,'Origin':BASE},timeout=25);r.raise_for_status()
+              soup=BeautifulSoup(r.content,'html.parser'); block=soup.select_one('#subCntTab .content')
+              compact=lambda s:re.sub(r'\s+','',s)
+              if not block or compact(p['title']) not in compact(block.get_text(' ',strip=True)): raise ReadError('detail missing or different title')
+              # Remove scripts and styles; never dump raw HTML or the contents of documents to public logs.
+              for e in block(['script','style','noscript']): e.decompose()
+              body=block.get_text('\n',strip=True)
+              # Exclude the exact duplicated title from body classification.
+              text=body.replace(p['title'],'')
+              r=S.get(CHECK,params=fields,headers={'Referer':BOARD,'X-Requested-With':'XMLHttpRequest'},timeout=25);r.raise_for_status()
+              result=r.json()
+              if not isinstance(result,dict) or result.get('mssage'): raise ReadError('attachment access denied')
+              if 'pstFileList' not in result: raise ReadError('attachment response missing list')
+              files=result['pstFileList'] or []
+              if not isinstance(files,list) or len(files)>100: raise ReadError('unexpected attachment count')
+              texts=[('body',text)]; errors=[]
+              for i,f in enumerate(files):
+                  name=str(f.get('fileNm') or '')
+                  if not Path(name).suffix and f.get('fileExtnNm'): name+='.'+str(f['fileExtnNm']).lstrip('.')
+                  try:
+                      if not f.get('dwnldUrlAddr'): raise ReadError('missing file key')
+                      with S.get(BASE+'/common/pstFileDownload.do',params={'fileKey':f['dwnldUrlAddr']},headers={'Referer':BOARD},timeout=(10,35),stream=True) as rr:
+                          rr.raise_for_status(); data=bytearray()
+                          for chunk in rr.iter_content(65536):
+                              data.extend(chunk)
+                              if len(data)>MAX_BYTES: raise ReadError('file size limit')
+                      parts,issues=attachment_parts(name,bytes(data));texts.extend(parts);errors.extend(issues)
+                      print('  READ',i+1,Path(name).suffix.lower(), 'OK' if not issues else 'PARTIAL/FAILED',flush=True)
+                  except Exception as e:
+                      errors.append(Path(name).suffix.lower() or 'unknown')
+                      print('  READ',i+1,Path(name).suffix.lower(),'FAILED',type(e).__name__,flush=True)
+                  time.sleep(.3)
+              return texts,errors
+
+
+          def check_post(p):
+              if scope(p['title'])=='other': return 'other',[]
+              texts,errors=fetch_post(p)
+              sc=scope(p['title'],[t for _,t in texts]); result=classify(p['title'],texts)
+              if sc=='other': return 'other',[]
+              if sc=='unknown': return 'review',['school type uncertain']+errors
+              if result=='yes': return 'yes',errors
+              if errors: return 'retry',errors
+              return result,[]
+
+
+          def save_state(state):
+              STATE.write_text(json.dumps(state,ensure_ascii=False,indent=2,sort_keys=True)+'\n',encoding='utf-8')
+              subprocess.run(['git','add',str(STATE)],check=True)
+              changed=subprocess.run(['git','diff','--cached','--quiet']).returncode
+              if changed==0:return
+              if changed!=1:raise RuntimeError('git diff failed')
+              subprocess.run(['git','commit','-m','Update alert checkpoint [skip ci]'],check=True,stdout=subprocess.DEVNULL)
+              subprocess.run(['git','push','origin','HEAD:main'],check=True,stdout=subprocess.DEVNULL)
+
+
+          def send(p,warning=False):
+              hook=os.environ.get('DISCORD_WEBHOOK_URL','')
+              if not re.fullmatch(r'https://discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9._-]+',hook): raise ReadError('webhook secret missing or invalid')
+              heading='⚠️ 자동 판독 확인 필요 (영어 모집 확정 아님)' if warning else '🔔 세종 초등학교 영어 강사 모집 공고'
+              # Only the public title/date and board link are sent. Suppress @everyone and user mentions.
+              message=f'{heading}\n**제목:** {p["title"]}\n**등록일:** {p["date"]}\n**게시글 번호:** {p["id"]}\n[공고 게시판]({BOARD})'
+              try:
+                  r=requests.post(hook,params={'wait':'true'},json={'content':message[:1900],'allowed_mentions':{'parse':[]}},timeout=25)
+                  if not 200<=r.status_code<300: raise ReadError('Discord HTTP '+str(r.status_code))
+              except requests.RequestException: raise ReadError('Discord delivery error') from None
+
+
+          def selftest():
+              cases=[('가락초등학교 강사 모집 공고','2. 모집 분야 및 인원\n레고닥터\n창의수학\n3. 지원 자격\n영어 자격증 소지자 우대','no'),('가락초등학교 강사 모집 공고','2. 모집 분야 및 인원\n창의수학\n영어회화\n1명\n3. 지원 자격','yes'),('가락초등학교 강사 모집 공고','모집 분야 | 영어놀이 | 1명','yes'),('가락초등학교 강사 모집 공고','모집 분야\n영어 제외\n수학','no'),('나래초 방과후 개인위탁 외부강사 모집 재공고(영어회화 외 4개 강좌)','', 'yes'),('초등학교 강사 모집 공고','영어 능력 관련 문의','review'),('가락초등학교 강사 모집 공고','모집 분야\n파닉스\n1명','yes'),('가락초등학교 강사 모집 공고','모집 분야\n영어회화 1명 월 14:00','yes')]
+              for title,text,want in cases:
+                  got=classify(title,[('notice.hwp',text)])
+                  if got!=want: raise AssertionError(f'classifier fixture expected {want}, got {got}: {text}')
+              assert classify('가락초 강사 모집',[('notice.hwp','모집 분야\n영어회화(1~2학년)\n1명')])=='yes'
+              assert classify('가락초 강사 모집',[('notice.hwp','모집 분야\n1. 영어\n2. 수학')])=='yes'
+              assert classify('가락초 강사 모집',[('notice.hwp','모집 분야\n창의수학\n[서식 1] 지원서\n모집 분야\n영어')])=='no'
+              assert scope('가락초등학교 강사 모집')=='elementary'
+              assert scope('나래초 방과후 강사 모집')=='elementary'
+              assert scope('새롬중학교 강사 모집')=='other'
+              assert classify('가락초등학교 강사 모집',[('지원서.docx','모집 분야\n영어')])=='no'
+              print('CLASSIFIER FIXTURES PASSED',len(cases)+7,flush=True)
+
+
+          def run():
+              selftest()
+              if LIVE and not os.environ.get('DISCORD_WEBHOOK_URL'): raise ReadError('webhook secret not configured')
+              if STATE.exists():
+                  state=json.loads(STATE.read_text(encoding='utf-8'))
+                  if state.get('version')!=1 or not isinstance(state.get('posts'),dict): raise ReadError('invalid checkpoint')
+              else: state={'version':1,'posts':{},'last_scan':None}
+              cutoff=TODAY-datetime.timedelta(days=7)
+              if state['last_scan']:
+                  cutoff=min(cutoff,datetime.date.fromisoformat(state['last_scan'])-datetime.timedelta(days=1))
+              posts=list_posts(cutoff)
+              pending={k:v['post'] for k,v in state['posts'].items() if v['status']=='retry' and v.get('post')}
+              candidates={p['id']:p for p in posts if p['date']>=cutoff.isoformat()}
+              candidates.update({k:p for k,p in pending.items() if k not in candidates})
+              totals={}; failed=False
+              for p in sorted(candidates.values(),key=lambda p:(p['date'],p['id'])):
+                  old=state['posts'].get(p['id'],{})
+                  if old.get('status') in {'yes','no','other','review'}: continue
+                  print('POST',p['id'],p['date'],p['title'],flush=True)
+                  try: status,errors=check_post(p)
+                  except Exception as e: status,errors='retry',[type(e).__name__]
+                  print('  RESULT',status,'; issues',len(errors),flush=True)
+                  totals[status]=totals.get(status,0)+1
+                  if not LIVE: continue
+                  entry={'status':status,'attempts':old.get('attempts',0)+1,'post':p,'warned':old.get('warned',False)}
+                  # Retry failed downloads on future runs. After 3 failures send a separate warning once.
+                  try:
+                      if status=='yes': send(p)
+                      elif status=='review' or (status=='retry' and entry['attempts']>=3):
+                          if not entry['warned']: send(p,warning=True); entry['warned']=True
+                  except Exception as e:
+                      print('  DELIVERY FAILED',type(e).__name__,flush=True); failed=True
+                      entry['status']='retry'; state['posts'][p['id']]=entry; continue
+                  state['posts'][p['id']]=entry
+                  # Persist each sent notification promptly to reduce repeated delivery after crashes.
+                  if status=='yes' or (entry['warned'] and not old.get('warned')): save_state(state)
+                  time.sleep(.5)
+              # Optional older English-positive real example from the saved board; no Discord transmission.
+              if not LIVE:
+                  p={'id':'170203','title':'2026학년도 나래초 방과후 개인위탁 외부강사 모집 재공고(영어회화 외 4개 강좌)','date':'2026-01-12'}
+                  try:
+                      texts,errors=fetch_post(p)
+                      print('REAL POSITIVE CONTROL:',classify('',[x for x in texts if x[0]!='body']),'; attachment count',len(texts)-1,'; errors',len(errors),flush=True)
+                  except Exception as e: print('REAL POSITIVE CONTROL UNAVAILABLE:',type(e).__name__,flush=True)
+              if LIVE:
+                  # Do not advance date on a delivery failure, but keep completed decisions.
+                  if not failed:state['last_scan']=TODAY.isoformat()
+                  save_state(state)
+              print('SUMMARY',json.dumps(totals,ensure_ascii=False),'MODE',MODE,flush=True)
+              if failed:raise ReadError('delivery error; checkpoint retained')
+              print('MONITOR RUN COMPLETE',flush=True)
+
+          if __name__=='__main__':
+              try:run()
+              except Exception as e:
+                  # Do not emit exceptions containing request URLs, file keys, or webhook secrets.
+                  print('MONITOR FAILED:',type(e).__name__,flush=True)
+                  raise SystemExit(1) from None
+          PYCODE
