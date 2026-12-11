@@ -63,6 +63,16 @@
       },
       "status": "review",
       "warned": true
+    },
+    "252543": {
+      "attempts": 1,
+      "post": {
+        "date": "2026-12-11",
+        "id": "252543",
+        "title": "2027학년도 으뜸초등학교 방과후 프로그램 개인위탁 강사 모집 공고"
+      },
+      "status": "no",
+      "warned": false
     }
   },
   "version": 1
