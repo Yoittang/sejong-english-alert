@@ -52,6 +52,17 @@
       },
       "status": "review",
       "warned": true
+    },
+    "252541": {
+      "attempts": 1,
+      "post": {
+        "date": "2026-12-11",
+        "id": "252541",
+        "schedule": "요일 미기재·협의 또는 확인 필요",
+        "title": "(테스트)2027학년도나성초등학교 방과후프로그램 개인위탁강사"
+      },
+      "status": "review",
+      "warned": true
     }
   },
   "version": 1
