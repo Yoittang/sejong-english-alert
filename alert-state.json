@@ -123,6 +123,26 @@
       },
       "status": "no",
       "warned": false
+    },
+    "252554": {
+      "attempts": 1,
+      "post": {
+        "date": "2026-12-16",
+        "id": "252554",
+        "title": "2027학년도 방과후 프로그램 개인위탁 강사 모집 공고(세종이음학교)"
+      },
+      "status": "other",
+      "warned": false
+    },
+    "252556": {
+      "attempts": 1,
+      "post": {
+        "date": "2026-12-16",
+        "id": "252556",
+        "title": "2027학년도 글벗초 방과후프로그램 개인위탁 외부강사 모집 공고"
+      },
+      "status": "no",
+      "warned": false
     }
   },
   "version": 1
