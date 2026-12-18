@@ -185,6 +185,16 @@
       },
       "status": "review",
       "warned": true
+    },
+    "252564": {
+      "attempts": 1,
+      "post": {
+        "date": "2026-12-18",
+        "id": "252564",
+        "title": "2027학년도 글벗초 방과후프로그램 개인위탁 외부강사 추가(체스&멘사보드)모집 공고"
+      },
+      "status": "no",
+      "warned": false
     }
   },
   "version": 1
