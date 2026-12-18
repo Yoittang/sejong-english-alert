@@ -205,6 +205,17 @@
       },
       "status": "no",
       "warned": false
+    },
+    "252566": {
+      "attempts": 1,
+      "post": {
+        "date": "2026-12-18",
+        "id": "252566",
+        "schedule": "요일 미기재·협의 또는 확인 필요",
+        "title": "2027 종촌초등학교 늘봄학교(방과후) 개인위탁 외부강사 매칭 안내"
+      },
+      "status": "review",
+      "warned": true
     }
   },
   "version": 1
