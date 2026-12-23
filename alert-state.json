@@ -267,6 +267,17 @@
       },
       "status": "no",
       "warned": false
+    },
+    "252575": {
+      "attempts": 1,
+      "post": {
+        "date": "2026-12-23",
+        "id": "252575",
+        "schedule": "요일 미기재·협의 또는 확인 필요",
+        "title": "2027학년도 가득초 방과후프로그램 개인위탁 외부강사 모집 공고"
+      },
+      "status": "review",
+      "warned": true
     }
   },
   "version": 1
