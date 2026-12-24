@@ -278,6 +278,26 @@
       },
       "status": "review",
       "warned": true
+    },
+    "252577": {
+      "attempts": 1,
+      "post": {
+        "date": "2026-12-24",
+        "id": "252577",
+        "title": "2027학년도 대평초 방과후프로그램 개인위탁 강사 모집(성장요가)"
+      },
+      "status": "no",
+      "warned": false
+    },
+    "252578": {
+      "attempts": 1,
+      "post": {
+        "date": "2026-12-24",
+        "id": "252578",
+        "title": "2027학년도 참샘초 방과후 프로그램 개인위탁 강사 공개 모집"
+      },
+      "status": "no",
+      "warned": false
     }
   },
   "version": 1
