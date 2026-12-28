@@ -298,6 +298,16 @@
       },
       "status": "no",
       "warned": false
+    },
+    "252584": {
+      "attempts": 1,
+      "post": {
+        "date": "2026-12-28",
+        "id": "252584",
+        "title": "2027학년도 대평초 방과후프로그램 개인위탁강사 모집(통기타)"
+      },
+      "status": "no",
+      "warned": false
     }
   },
   "version": 1
