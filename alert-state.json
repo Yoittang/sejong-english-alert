@@ -328,6 +328,26 @@
       },
       "status": "no",
       "warned": false
+    },
+    "252595": {
+      "attempts": 1,
+      "post": {
+        "date": "2026-12-29",
+        "id": "252595",
+        "title": "2027학년도 다정초 방과후학교 프로그램 강사 선발 모집 공고(농구, 생태마을)"
+      },
+      "status": "no",
+      "warned": false
+    },
+    "252597": {
+      "attempts": 1,
+      "post": {
+        "date": "2026-12-29",
+        "id": "252597",
+        "title": "2027학년도 대평초 방과후프로그램 강사 모집(창의과학)"
+      },
+      "status": "no",
+      "warned": false
     }
   },
   "version": 1
