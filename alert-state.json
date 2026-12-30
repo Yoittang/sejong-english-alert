@@ -358,6 +358,16 @@
       },
       "status": "no",
       "warned": false
+    },
+    "252608": {
+      "attempts": 1,
+      "post": {
+        "date": "2026-12-30",
+        "id": "252608",
+        "title": "2027학년도 새뜸초 방과후 프로그램 외부강사 추가 모집 공고"
+      },
+      "status": "no",
+      "warned": false
     }
   },
   "version": 1
