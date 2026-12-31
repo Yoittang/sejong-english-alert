@@ -368,6 +368,17 @@
       },
       "status": "no",
       "warned": false
+    },
+    "252624": {
+      "attempts": 1,
+      "post": {
+        "date": "2026-12-31",
+        "id": "252624",
+        "schedule": "영어 화·목",
+        "title": "[늘봄초] 2027학년도 늘봄초등학교 방과후프로그램 개인위탁 강사 모집 공고"
+      },
+      "status": "conflict",
+      "warned": false
     }
   },
   "version": 1
